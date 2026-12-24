@@ -9,12 +9,13 @@ use crate::{
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::RunSystemOnce;
-use bevy_log::{debug, info, warn};
+use bevy_log::{debug, info, warn, warn_once};
+use bevy_platform::time::Instant;
 use bevy_utils::default;
 use bevy_window::{
     CompositeAlphaMode, PresentMode, PrimaryWindow, RawHandleWrapper, Window, WindowClosing,
 };
-use core::num::NonZero;
+use core::{num::NonZero, time::Duration};
 use wgpu::{
     SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
@@ -234,6 +235,35 @@ pub struct SurfaceData {
     texture_view_format: Option<TextureFormat>,
 }
 
+/// Marks a window whose surface could not be (re)configured because the driver reported no
+/// surface capabilities (observed with Vulkan on Windows while the display is asleep).
+///
+/// While present, [`prepare_windows`] skips the window and [`create_surfaces`] retries the
+/// (re)configuration with the window's current size once `not_before` has passed.
+#[derive(Component)]
+pub struct SurfaceRetry {
+    not_before: Instant,
+}
+
+/// Pause between attempts, so a driver that keeps failing does not flood the log.
+const SURFACE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+impl SurfaceRetry {
+    fn later() -> Self {
+        Self {
+            not_before: Instant::now() + SURFACE_RETRY_INTERVAL,
+        }
+    }
+
+    fn due(&self) -> bool {
+        Instant::now() >= self.not_before
+    }
+}
+
+fn capabilities_missing(caps: &wgpu::SurfaceCapabilities) -> bool {
+    caps.present_modes.is_empty() || caps.formats.is_empty()
+}
+
 /// (re)configures window surfaces, and obtains a swapchain texture for rendering.
 ///
 /// NOTE: `get_current_texture` in `prepare_windows` can take a long time if the GPU workload is
@@ -256,12 +286,20 @@ pub struct SurfaceData {
 ///   [`Backends::GL`](crate::settings::Backends::GL) with the `gles` feature enabled if your
 ///   GPU/drivers support `OpenGL 4.3` / `OpenGL ES 3.0` or later.
 pub fn prepare_windows(
-    mut windows: Query<(MainEntity, &mut ExtractedWindow, Option<&SurfaceData>)>,
+    mut commands: Commands,
+    mut windows: Query<(
+        Entity,
+        MainEntity,
+        &mut ExtractedWindow,
+        Option<&SurfaceData>,
+        Has<SurfaceRetry>,
+    )>,
     render_device: Res<RenderDevice>,
+    render_adapter: Res<RenderAdapter>,
     sorted_cameras: Res<crate::camera::SortedCameras>,
     #[cfg(target_os = "linux")] render_instance: Res<RenderInstance>,
 ) {
-    for (main_entity, mut window, maybe_surface_data) in &mut windows {
+    for (entity, main_entity, mut window, maybe_surface_data, waiting) in &mut windows {
         // Skip acquiring a swap-chain texture for windows that no camera
         // targets. This avoids a wasted clear pass in
         // `handle_uncovered_swap_chains` that triggers a DMA-fence fd leak on
@@ -280,6 +318,11 @@ pub fn prepare_windows(
         let Some(surface_data) = maybe_surface_data else {
             continue;
         };
+
+        // The surface is waiting for the driver to report capabilities again (`create_surfaces`).
+        if waiting {
+            continue;
+        }
 
         // We didn't present the previous frame, so we can keep using our existing swapchain texture.
         if window.has_swapchain_texture() && !window.size_changed && !window.present_mode_changed {
@@ -325,6 +368,15 @@ pub fn prepare_windows(
                 );
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
+                // Configuring a surface without capabilities is a validation error, which by
+                // default quits the app. Let `create_surfaces` retry instead.
+                if capabilities_missing(&surface.get_capabilities(&render_adapter)) {
+                    warn_once!(
+                        "Surface is outdated and reports no capabilities; retrying until the driver reports them."
+                    );
+                    commands.entity(entity).insert(SurfaceRetry::later());
+                    continue;
+                }
                 render_device.configure_surface(surface, &surface_data.configuration);
                 let frame = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(surface_texture)
@@ -349,8 +401,16 @@ pub fn prepare_windows(
     }
 }
 
-pub fn need_surface_configuration(windows: Query<(&ExtractedWindow, Has<SurfaceData>)>) -> bool {
-    for (window, has_surface_data) in &windows {
+pub fn need_surface_configuration(
+    windows: Query<(&ExtractedWindow, Has<SurfaceData>, Option<&SurfaceRetry>)>,
+) -> bool {
+    for (window, has_surface_data, retry) in &windows {
+        if let Some(retry) = retry {
+            if retry.due() {
+                return true;
+            }
+            continue;
+        }
         if !has_surface_data || window.size_changed || window.present_mode_changed {
             return true;
         }
@@ -375,12 +435,20 @@ pub fn create_surfaces(
         &mut ExtractedWindow,
         &RawHandleWrapper,
         Option<&mut SurfaceData>,
+        Option<&SurfaceRetry>,
     )>,
     render_instance: Res<RenderInstance>,
     render_adapter: Res<RenderAdapter>,
     render_device: Res<RenderDevice>,
 ) {
-    for (entity, mut window, handle, mut maybe_surface_data) in &mut windows {
+    for (entity, mut window, handle, mut maybe_surface_data, retry) in &mut windows {
+        // A window waiting for the driver is retried with its current size once the pause has
+        // passed; size or present mode changes in between are picked up then.
+        let retry_due = match retry {
+            Some(retry) if !retry.due() => continue,
+            Some(_) => true,
+            None => false,
+        };
         let Some(data) = maybe_surface_data.as_mut() else {
             let surface_target = SurfaceTargetUnsafe::RawHandle {
                 raw_display_handle: Some(handle.get_display_handle()),
@@ -395,12 +463,26 @@ pub fn create_surfaces(
                     .expect("Failed to create wgpu surface")
             };
             let caps = surface.get_capabilities(&render_adapter);
-            let present_mode = present_mode(&window, &caps);
+            // Some drivers (seen with Vulkan on Windows while the display is off or the session is
+            // locked) fail to report surface capabilities, which wgpu turns into empty lists.
+            // Retry later instead of panicking.
+            let (Some(present_mode), Some(&first_format)) =
+                (present_mode(&window, &caps), caps.formats.first())
+            else {
+                warn_once!(
+                    "Surface reported no capabilities (present modes: {:?}, formats: {:?}); \
+                     retrying until the driver reports them.",
+                    caps.present_modes,
+                    caps.formats
+                );
+                commands.entity(entity).insert(SurfaceRetry::later());
+                continue;
+            };
             let formats = caps.formats;
             // For future HDR output support, we'll need to request a format that supports HDR,
             // but as of wgpu 0.15 that is not yet supported.
             // Prefer sRGB formats for surfaces, but fall back to first available format if no sRGB formats are available.
-            let mut format = *formats.first().expect("No supported formats for surface");
+            let mut format = first_format;
             for available_format in formats {
                 // Rgba8UnormSrgb and Bgra8UnormSrgb and the only sRGB formats wgpu exposes that we can use for surfaces.
                 if available_format == TextureFormat::Rgba8UnormSrgb
@@ -442,15 +524,18 @@ pub fn create_surfaces(
 
             render_device.configure_surface(&surface, &configuration);
 
-            commands.entity(entity).insert(SurfaceData {
-                surface: WgpuSurface::new(surface),
-                configuration,
-                texture_view_format,
-            });
+            commands
+                .entity(entity)
+                .insert(SurfaceData {
+                    surface: WgpuSurface::new(surface),
+                    configuration,
+                    texture_view_format,
+                })
+                .remove::<SurfaceRetry>();
             continue;
         };
 
-        if window.size_changed || window.present_mode_changed {
+        if window.size_changed || window.present_mode_changed || retry_due {
             // normally this is dropped on present but we double check here to be safe as failure to
             // drop it will cause validation errors in wgpu
             drop(window.swap_chain_texture.take());
@@ -463,13 +548,32 @@ pub fn create_surfaces(
             data.configuration.width = window.physical_width;
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
-            data.configuration.present_mode = present_mode(&window, &caps);
+            let (false, Some(present_mode)) =
+                (capabilities_missing(&caps), present_mode(&window, &caps))
+            else {
+                // Keep the new size and retry later; `size_changed` only lasts one frame.
+                warn_once!(
+                    "Surface reported no capabilities while reconfiguring; retrying until the driver reports them."
+                );
+                commands.entity(entity).insert(SurfaceRetry::later());
+                continue;
+            };
+            data.configuration.present_mode = present_mode;
             render_device.configure_surface(&data.surface, &data.configuration);
+            if retry.is_some() {
+                commands.entity(entity).remove::<SurfaceRetry>();
+            }
         }
     }
 }
 
-fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+/// Chooses a supported present mode, falling back as documented on [`PresentMode`].
+///
+/// Returns `None` only if the surface reports no present modes at all (driver failure).
+fn present_mode(
+    window: &ExtractedWindow,
+    caps: &wgpu::SurfaceCapabilities,
+) -> Option<wgpu::PresentMode> {
     let present_mode = match window.present_mode {
         PresentMode::Fifo => wgpu::PresentMode::Fifo,
         PresentMode::FifoRelaxed => wgpu::PresentMode::FifoRelaxed,
@@ -495,6 +599,9 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
         // Always end in FIFO to make sure it's always supported
         x => &[x, wgpu::PresentMode::Fifo][..],
     };
+    if caps.present_modes.is_empty() {
+        return None;
+    }
     let new_present_mode = fallbacks
         .iter()
         .copied()
@@ -509,5 +616,5 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
     if new_present_mode != present_mode && fallbacks.contains(&present_mode) {
         info!("PresentMode {present_mode:?} requested but not available. Falling back to {new_present_mode:?}");
     }
-    new_present_mode
+    Some(new_present_mode)
 }
