@@ -1,3 +1,6 @@
+use crate::specialization_memo::{
+    self, FrameMemo, MemoMode, QueueCounter, SpecializeFrame, SpecializeStats,
+};
 use crate::*;
 use alloc::sync::Arc;
 use bevy_asset::prelude::AssetChanged;
@@ -994,9 +997,15 @@ pub(crate) fn specialize_material_meshes(
     state: &mut SystemState<SpecializeMaterialMeshesSystemParam>,
     mut work_items: Local<Vec<SpecializationWorkItem>>,
     mut all_views: Local<HashSet<RetainedViewEntity, FixedHasher>>,
+    mut memo: Local<FrameMemo>,
+    mut results: Local<Vec<(RetainedViewEntity, MainEntity, CachedRenderPipelineId)>>,
+    mut stats: Local<SpecializeStats>,
 ) {
+    let stats_start = specialization_memo::stats_start();
     work_items.clear();
     all_views.clear();
+    memo.clear();
+    results.clear();
 
     {
         let SpecializeMaterialMeshesSystemParam {
@@ -1161,6 +1170,11 @@ pub(crate) fn specialize_material_meshes(
         pending_mesh_material_queues.expire_stale_views(&all_views);
     }
 
+    let mode = specialization_memo::memo_mode();
+    let mut frame = SpecializeFrame {
+        items: u32::try_from(work_items.len()).unwrap_or(u32::MAX),
+        ..Default::default()
+    };
     for item in work_items.drain(..) {
         let key = ErasedMaterialPipelineKey {
             type_id: item.material_type_id,
@@ -1171,21 +1185,58 @@ pub(crate) fn specialize_material_meshes(
         let Some(base_specialize) = item.properties.base_specialize else {
             continue;
         };
-        match base_specialize(world, key, &item.layout, &item.properties) {
+        if mode == MemoMode::Off {
+            frame.base_calls += 1;
+            match base_specialize(world, key, &item.layout, &item.properties) {
+                Ok(pipeline_id) => {
+                    results.push((item.retained_view_entity, item.visible_entity, pipeline_id));
+                }
+                Err(err) => error!("{}", err),
+            }
+            continue;
+        }
+
+        // `SpecializedMeshPipelines` caches by exactly this key, so a hit
+        // yields the pipeline `base_specialize` would return again.
+        let memo_key = (key, item.layout);
+        if let Some(pipeline_id) = memo.get(&memo_key) {
+            if mode == MemoMode::Check {
+                frame.base_calls += 1;
+                let (key, layout) = &memo_key;
+                match base_specialize(world, key.clone(), layout, &item.properties) {
+                    Ok(fresh) if fresh == pipeline_id => {}
+                    _ => frame.mismatches += 1,
+                }
+            }
+            results.push((item.retained_view_entity, item.visible_entity, pipeline_id));
+            continue;
+        }
+        frame.base_calls += 1;
+        let (key, layout) = &memo_key;
+        match base_specialize(world, key.clone(), layout, &item.properties) {
             Ok(pipeline_id) => {
-                world
-                    .resource_mut::<SpecializedMaterialPipelineCache>()
-                    .entry(item.retained_view_entity)
-                    .or_default()
-                    .insert(item.visible_entity, pipeline_id);
+                memo.insert(memo_key, pipeline_id);
+                results.push((item.retained_view_entity, item.visible_entity, pipeline_id));
             }
             Err(err) => error!("{}", err),
         }
     }
 
-    world
-        .resource_mut::<SpecializedMaterialPipelineCache>()
-        .retain(|view, _| all_views.contains(view));
+    let mut specialized_material_pipeline_cache =
+        world.resource_mut::<SpecializedMaterialPipelineCache>();
+    for &(view, entity, pipeline_id) in results.iter() {
+        specialized_material_pipeline_cache
+            .entry(view)
+            .or_default()
+            .insert(entity, pipeline_id);
+    }
+    specialized_material_pipeline_cache.retain(|view, _| all_views.contains(view));
+
+    if let Some(start) = stats_start {
+        frame.distinct = u32::try_from(memo.len()).unwrap_or(u32::MAX);
+        frame.micros = specialization_memo::micros_since(start);
+        stats.push_specialize(frame);
+    }
 }
 
 /// For each view, iterates over all the meshes visible from that view and adds
@@ -1212,8 +1263,10 @@ pub fn queue_material_meshes(
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
-    mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
+    mut scratch: Local<(MainEntityHashSet, QueueCounter)>,
 ) {
+    let stats_start = specialization_memo::stats_start();
+    let (mesh_instances_queued_this_iteration_scratch_space, queue_counter) = &mut *scratch;
     for (view, visible_entities, has_transmission) in &views {
         let (
             Some(opaque_phase),
@@ -1263,7 +1316,7 @@ pub fn queue_material_meshes(
             view.retained_view_entity,
             render_visible_mesh_entities,
             &view_pending_mesh_material_queues.prev_frame,
-            &mut mesh_instances_queued_this_iteration_scratch_space,
+            mesh_instances_queued_this_iteration_scratch_space,
         ) {
             let Some(pipeline_id) = view_specialized_material_pipeline_cache
                 .get(visible_entity)
@@ -1301,6 +1354,9 @@ pub fn queue_material_meshes(
             let Some(mesh_slabs) = mesh_allocator.mesh_slabs(&mesh_instance.mesh_asset_id()) else {
                 continue;
             };
+            if stats_start.is_some() {
+                queue_counter.count(pipeline_id);
+            }
 
             let render_phase_type = if !has_transmission {
                 // Fall back to rendering based on alpha mode when `ScreenSpaceTransmission` is disabled
@@ -1460,6 +1516,9 @@ pub fn queue_material_meshes(
                 }
             }
         }
+    }
+    if let Some(start) = stats_start {
+        queue_counter.finish(start);
     }
 }
 
