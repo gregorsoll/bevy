@@ -1,3 +1,4 @@
+use crate::queue_skip::{self, CheckSnapshot, Placement, PlacementInput, SkipMode};
 use crate::specialization_memo::{
     self, FrameMemo, MemoMode, QueueCounter, SpecializeFrame, SpecializeStats,
 };
@@ -1263,10 +1264,21 @@ pub fn queue_material_meshes(
     )>,
     specialized_material_pipeline_cache: ResMut<SpecializedMaterialPipelineCache>,
     dirty_specializations: Res<DirtySpecializations>,
-    mut scratch: Local<(MainEntityHashSet, QueueCounter)>,
+    mut scratch: Local<(
+        MainEntityHashSet,
+        QueueCounter,
+        MainEntityHashSet,
+        MainEntityHashMap<CheckSnapshot>,
+    )>,
 ) {
     let stats_start = specialization_memo::stats_start();
-    let (mesh_instances_queued_this_iteration_scratch_space, queue_counter) = &mut *scratch;
+    let skip_mode = queue_skip::skip_mode();
+    let (
+        mesh_instances_queued_this_iteration_scratch_space,
+        queue_counter,
+        skip_candidates,
+        check_snapshots,
+    ) = &mut *scratch;
     for (view, visible_entities, has_transmission) in &views {
         let (
             Some(opaque_phase),
@@ -1293,10 +1305,53 @@ pub fn queue_material_meshes(
             continue;
         };
 
+        let lookups = PlacementLookups {
+            view_cache: view_specialized_material_pipeline_cache,
+            render_material_instances: &render_material_instances,
+            render_mesh_instances: &render_mesh_instances,
+            render_materials: &render_materials,
+            mesh_allocator: &mesh_allocator,
+            has_transmission,
+            gpu_preprocessing_support: &gpu_preprocessing_support,
+        };
+        skip_candidates.clear();
+        check_snapshots.clear();
+        let skip_view = skip_mode != SkipMode::Off
+            && !dirty_specializations.must_wipe_specializations_for_view(view.retained_view_entity);
+
         // First, remove meshes that need to be respecialized, and those that were removed, from the bins.
         for &main_entity in dirty_specializations
             .iter_to_dequeue(view.retained_view_entity, render_visible_mesh_entities)
         {
+            if skip_view
+                && is_skip_candidate(
+                    main_entity,
+                    &dirty_specializations,
+                    opaque_phase,
+                    alpha_mask_phase,
+                )
+            {
+                if skip_mode == SkipMode::On {
+                    // Decided when the queue loop reaches the entity.
+                    skip_candidates.insert(main_entity);
+                    queue_counter.skip.candidates += 1;
+                    continue;
+                }
+                let mut snapshot = CheckSnapshot::take(main_entity, opaque_phase, alpha_mask_phase);
+                snapshot.would_skip = lookups
+                    .placement(&main_entity, opaque_phase, alpha_mask_phase)
+                    .is_some_and(|placement| {
+                        queue_skip::already_placed(
+                            &placement,
+                            main_entity,
+                            opaque_phase,
+                            alpha_mask_phase,
+                        )
+                    });
+                queue_counter.skip.candidates += 1;
+                queue_counter.skip.skipped += u32::from(snapshot.would_skip);
+                check_snapshots.insert(main_entity, snapshot);
+            }
             opaque_phase.remove(main_entity);
             alpha_mask_phase.remove(main_entity);
             transmissive_phase.remove(Entity::PLACEHOLDER, main_entity);
@@ -1318,6 +1373,28 @@ pub fn queue_material_meshes(
             &view_pending_mesh_material_queues.prev_frame,
             mesh_instances_queued_this_iteration_scratch_space,
         ) {
+            if skip_candidates.remove(visible_entity) {
+                let placed = lookups
+                    .placement(visible_entity, opaque_phase, alpha_mask_phase)
+                    .is_some_and(|placement| {
+                        queue_skip::already_placed(
+                            &placement,
+                            *visible_entity,
+                            opaque_phase,
+                            alpha_mask_phase,
+                        )
+                    });
+                if placed {
+                    queue_counter.skip.skipped += 1;
+                    continue;
+                }
+                // Changed after all: the old path from here on.
+                opaque_phase.remove(*visible_entity);
+                alpha_mask_phase.remove(*visible_entity);
+                transmissive_phase.remove(Entity::PLACEHOLDER, *visible_entity);
+                transparent_phase.remove(Entity::PLACEHOLDER, *visible_entity);
+            }
+
             let Some(pipeline_id) = view_specialized_material_pipeline_cache
                 .get(visible_entity)
                 .copied()
@@ -1516,9 +1593,99 @@ pub fn queue_material_meshes(
                 }
             }
         }
+
+        // Candidates the queue loop didn't reach are dequeued like before.
+        for main_entity in skip_candidates.drain() {
+            opaque_phase.remove(main_entity);
+            alpha_mask_phase.remove(main_entity);
+            transmissive_phase.remove(Entity::PLACEHOLDER, main_entity);
+            transparent_phase.remove(Entity::PLACEHOLDER, main_entity);
+        }
+
+        // Check mode: compare the skip decisions with what the old path did.
+        for (main_entity, snapshot) in check_snapshots.drain() {
+            let unchanged = snapshot.unchanged_after(main_entity, opaque_phase, alpha_mask_phase)
+                && !transmissive_phase
+                    .items
+                    .contains_key(&(Entity::PLACEHOLDER, main_entity))
+                && !transparent_phase
+                    .items
+                    .contains_key(&(Entity::PLACEHOLDER, main_entity));
+            queue_counter.skip.unchanged += u32::from(unchanged);
+            queue_counter.skip.mismatches += u32::from(unchanged != snapshot.would_skip);
+        }
     }
     if let Some(start) = stats_start {
         queue_counter.finish(start);
+    } else {
+        queue_counter.report_mismatches();
+    }
+}
+
+/// True if `main_entity` is only dirty because its mesh or material changed
+/// and it currently sits in the opaque or alpha mask phase, so that it may
+/// keep its bin. See [`queue_skip`].
+fn is_skip_candidate(
+    main_entity: MainEntity,
+    dirty_specializations: &DirtySpecializations,
+    opaque_phase: &BinnedRenderPhase<Opaque3d>,
+    alpha_mask_phase: &BinnedRenderPhase<AlphaMask3d>,
+) -> bool {
+    dirty_specializations
+        .changed_renderables
+        .contains(&main_entity)
+        && !dirty_specializations
+            .removed_renderables
+            .contains(&main_entity)
+        && (opaque_phase.cached_entity(main_entity).is_some()
+            || alpha_mask_phase.cached_entity(main_entity).is_some())
+}
+
+/// The lookups `queue_material_meshes` does for one entity before binning it.
+struct PlacementLookups<'a> {
+    view_cache: &'a SpecializedMaterialViewPipelineCache,
+    render_material_instances: &'a RenderMaterialInstances,
+    render_mesh_instances: &'a RenderMeshInstances,
+    render_materials: &'a ErasedRenderAssets<PreparedMaterial>,
+    mesh_allocator: &'a MeshAllocator,
+    has_transmission: bool,
+    gpu_preprocessing_support: &'a GpuPreprocessingSupport,
+}
+
+impl PlacementLookups<'_> {
+    /// The placement of `visible_entity`, or `None` where the queue loop
+    /// would skip or postpone the entity.
+    fn placement(
+        &self,
+        visible_entity: &MainEntity,
+        opaque_phase: &BinnedRenderPhase<Opaque3d>,
+        alpha_mask_phase: &BinnedRenderPhase<AlphaMask3d>,
+    ) -> Option<Placement> {
+        let pipeline_id = self.view_cache.get(visible_entity).copied()?;
+        let material_instance = self
+            .render_material_instances
+            .instances
+            .get(visible_entity)?;
+        let mesh_instance = self
+            .render_mesh_instances
+            .render_mesh_queue_data(*visible_entity)?;
+        let material = self.render_materials.get(material_instance.asset_id)?;
+        let mesh_slabs = self
+            .mesh_allocator
+            .mesh_slabs(&mesh_instance.mesh_asset_id())?;
+        let input = PlacementInput {
+            pipeline_id,
+            material,
+            mesh_instance: &mesh_instance,
+            mesh_slabs,
+            has_transmission: self.has_transmission,
+            gpu_preprocessing_support: self.gpu_preprocessing_support,
+        };
+        Some(queue_skip::placement(
+            &input,
+            opaque_phase,
+            alpha_mask_phase,
+        ))
     }
 }
 

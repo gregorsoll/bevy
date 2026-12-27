@@ -50,6 +50,7 @@ mod pbr_material;
 mod prepass;
 mod render;
 mod ssao;
+mod queue_skip;
 mod specialization_memo;
 mod ssr;
 mod transmission;

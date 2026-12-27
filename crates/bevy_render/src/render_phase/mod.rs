@@ -795,6 +795,19 @@ where
 {
     /// Information that we use to identify a cached entity in a bin.
     pub cached_bin_key: Option<CachedBinKey<BPI>>,
+    /// The input uniform index the entity was binned with. Default when the
+    /// entity has no bin.
+    pub input_uniform_index: InputUniformIndex,
+}
+
+impl<BPI> PartialEq for CachedBinnedEntity<BPI>
+where
+    BPI: BinnedPhaseItem,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.cached_bin_key == other.cached_bin_key
+            && self.input_uniform_index == other.input_uniform_index
+    }
 }
 
 /// Information that we use to identify a cached entity in a bin.
@@ -818,6 +831,7 @@ where
     fn clone(&self) -> Self {
         CachedBinnedEntity {
             cached_bin_key: self.cached_bin_key.clone(),
+            input_uniform_index: self.input_uniform_index,
         }
     }
 }
@@ -1144,13 +1158,16 @@ where
         }
 
         // Update the cache.
-        self.update_cache(
+        self.cached_entity_bin_keys.insert(
             main_entity,
-            Some(CachedBinKey {
-                batch_set_key,
-                bin_key,
-                phase_type,
-            }),
+            CachedBinnedEntity {
+                cached_bin_key: Some(CachedBinKey {
+                    batch_set_key,
+                    bin_key,
+                    phase_type,
+                }),
+                input_uniform_index,
+            },
         );
     }
 
@@ -1160,9 +1177,54 @@ where
         main_entity: MainEntity,
         cached_bin_key: Option<CachedBinKey<BPI>>,
     ) {
-        let new_cached_binned_entity = CachedBinnedEntity { cached_bin_key };
+        let new_cached_binned_entity = CachedBinnedEntity {
+            cached_bin_key,
+            input_uniform_index: InputUniformIndex::default(),
+        };
         self.cached_entity_bin_keys
             .insert(main_entity, new_cached_binned_entity);
+    }
+
+    /// Returns what this phase remembers about the bin of `main_entity`, or
+    /// `None` if the entity isn't in this phase.
+    pub fn cached_entity(&self, main_entity: MainEntity) -> Option<&CachedBinnedEntity<BPI>> {
+        self.cached_entity_bin_keys.get(&main_entity)
+    }
+
+    /// Returns the cache entry that [`Self::add`] would leave for these
+    /// arguments, including the phase type override that `add` applies.
+    pub fn expected_cached_entity(
+        &self,
+        batch_set_key: BPI::BatchSetKey,
+        bin_key: BPI::BinKey,
+        input_uniform_index: InputUniformIndex,
+        mut phase_type: BinnedRenderPhaseType,
+    ) -> CachedBinnedEntity<BPI> {
+        if self.gpu_preprocessing_mode == GpuPreprocessingMode::PreprocessingOnly
+            && phase_type == BinnedRenderPhaseType::MultidrawableMesh
+        {
+            phase_type = BinnedRenderPhaseType::BatchableMesh;
+        }
+        CachedBinnedEntity {
+            cached_bin_key: Some(CachedBinKey {
+                batch_set_key,
+                bin_key,
+                phase_type,
+            }),
+            input_uniform_index,
+        }
+    }
+
+    /// Returns true if `main_entity` is in this phase exactly as `expected`
+    /// describes it. Removing and re-adding such an entity leaves the same
+    /// bins with the same entities and input uniform indices; only the order
+    /// of entities inside a bin, which is unspecified, could differ.
+    pub fn is_cached_as(
+        &self,
+        main_entity: MainEntity,
+        expected: &CachedBinnedEntity<BPI>,
+    ) -> bool {
+        self.cached_entity_bin_keys.get(&main_entity) == Some(expected)
     }
 
     /// Encodes the GPU commands needed to render all entities in this phase.
@@ -2829,5 +2891,130 @@ mod tests {
             }
             assert_eq!(batch_set.instance_count, total_instance_count);
         }
+    }
+}
+
+#[cfg(test)]
+mod cached_entity_tests {
+    use core::ops::Range;
+
+    use bevy_ecs::entity::Entity;
+    use bevy_material::labels::DrawFunctionId;
+
+    use super::{
+        BinnedPhaseItem, BinnedRenderPhase, BinnedRenderPhaseType, GpuPreprocessingMode,
+        InputUniformIndex, PhaseItem, PhaseItemBatchSetKey, PhaseItemExtraIndex,
+    };
+    use crate::sync_world::MainEntity;
+
+    struct Item;
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    struct Key(u32);
+
+    impl PhaseItemBatchSetKey for Key {
+        fn indexed(&self) -> bool {
+            true
+        }
+    }
+
+    impl BinnedPhaseItem for Item {
+        type BinKey = Key;
+        type BatchSetKey = Key;
+
+        fn new(
+            _: Key,
+            _: Key,
+            _: (Entity, MainEntity),
+            _: Range<u32>,
+            _: PhaseItemExtraIndex,
+        ) -> Self {
+            Item
+        }
+    }
+
+    impl PhaseItem for Item {
+        fn entity(&self) -> Entity {
+            unimplemented!()
+        }
+        fn main_entity(&self) -> MainEntity {
+            unimplemented!()
+        }
+        fn draw_function(&self) -> DrawFunctionId {
+            unimplemented!()
+        }
+        fn batch_range(&self) -> &Range<u32> {
+            unimplemented!()
+        }
+        fn batch_range_mut(&mut self) -> &mut Range<u32> {
+            unimplemented!()
+        }
+        fn extra_index(&self) -> PhaseItemExtraIndex {
+            unimplemented!()
+        }
+        fn batch_range_and_extra_index_mut(
+            &mut self,
+        ) -> (&mut Range<u32>, &mut PhaseItemExtraIndex) {
+            unimplemented!()
+        }
+    }
+
+    fn entity(index: u32) -> MainEntity {
+        MainEntity::from(Entity::from_raw_u32(index).unwrap())
+    }
+
+    #[test]
+    fn cached_entity_matches_add_arguments() {
+        for (mode, phase_type) in [
+            (
+                GpuPreprocessingMode::None,
+                BinnedRenderPhaseType::BatchableMesh,
+            ),
+            (
+                GpuPreprocessingMode::None,
+                BinnedRenderPhaseType::UnbatchableMesh,
+            ),
+            (
+                GpuPreprocessingMode::PreprocessingOnly,
+                BinnedRenderPhaseType::MultidrawableMesh,
+            ),
+        ] {
+            let mut phase = BinnedRenderPhase::<Item>::new(mode);
+            let a = entity(1);
+            let b = entity(2);
+            phase.add(
+                Key(1),
+                Key(2),
+                (Entity::PLACEHOLDER, a),
+                InputUniformIndex(5),
+                phase_type,
+            );
+
+            let same =
+                phase.expected_cached_entity(Key(1), Key(2), InputUniformIndex(5), phase_type);
+            assert!(phase.is_cached_as(a, &same));
+            assert!(!phase.is_cached_as(b, &same));
+            for other in [
+                phase.expected_cached_entity(Key(9), Key(2), InputUniformIndex(5), phase_type),
+                phase.expected_cached_entity(Key(1), Key(9), InputUniformIndex(5), phase_type),
+                phase.expected_cached_entity(Key(1), Key(2), InputUniformIndex(6), phase_type),
+            ] {
+                assert!(!phase.is_cached_as(a, &other));
+            }
+
+            phase.remove(a);
+            assert!(phase.cached_entity(a).is_none());
+            assert!(!phase.is_cached_as(a, &same));
+        }
+    }
+
+    #[test]
+    fn cache_without_bin_has_default_index() {
+        let mut phase = BinnedRenderPhase::<Item>::new(GpuPreprocessingMode::None);
+        let a = entity(1);
+        phase.update_cache(a, None);
+        let cached = phase.cached_entity(a).unwrap();
+        assert!(cached.cached_bin_key.is_none());
+        assert_eq!(cached.input_uniform_index, InputUniformIndex::default());
     }
 }

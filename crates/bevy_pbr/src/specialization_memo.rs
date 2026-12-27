@@ -30,6 +30,8 @@ use bevy_platform::hash::FixedHasher;
 use bevy_platform::time::Instant;
 use bevy_render::render_resource::CachedRenderPipelineId;
 
+use crate::queue_skip::SkipCounts;
+
 /// How the memo behaves, from the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemoMode {
@@ -129,6 +131,7 @@ pub(crate) struct QueueFrame {
     pub(crate) items: u32,
     pub(crate) distinct_pipelines: u32,
     pub(crate) micros: u32,
+    pub(crate) skip: SkipCounts,
 }
 
 /// Rolling statistics, logged every `BEVY_MATERIAL_SPECIALIZE_STATS` frames.
@@ -167,6 +170,8 @@ pub(crate) fn micros_since(start: Instant) -> u32 {
 pub struct QueueCounter {
     items: u32,
     pipelines: HashSet<CachedRenderPipelineId, FixedHasher>,
+    /// Counters of the queue skip, see [`crate::queue_skip`].
+    pub(crate) skip: SkipCounts,
 }
 
 impl QueueCounter {
@@ -178,13 +183,31 @@ impl QueueCounter {
 
     /// Hands the frame over to the statistics and resets the counter.
     pub(crate) fn finish(&mut self, start: Instant) {
+        let micros = micros_since(start);
+        self.report_mismatches();
         push_queue(QueueFrame {
             items: self.items,
             distinct_pipelines: u32::try_from(self.pipelines.len()).unwrap_or(u32::MAX),
-            micros: micros_since(start),
+            micros,
+            skip: self.skip,
         });
         self.items = 0;
         self.pipelines.clear();
+        self.skip = SkipCounts::default();
+    }
+
+    /// Logs wrong skip decisions of this frame (check mode) and resets the
+    /// skip counters when no statistics are collected.
+    pub(crate) fn report_mismatches(&mut self) {
+        if self.skip.mismatches > 0 {
+            error!(
+                "material queue skip: {} skip decisions differ from the old path in one frame",
+                self.skip.mismatches
+            );
+        }
+        if !stats_enabled() {
+            self.skip = SkipCounts::default();
+        }
     }
 }
 
@@ -218,13 +241,18 @@ impl SpecializeStats {
         let q_items: u64 = queue.iter().map(|f| u64::from(f.items)).sum();
         let q_distinct: u64 = queue.iter().map(|f| u64::from(f.distinct_pipelines)).sum();
         let q_max = queue.iter().map(|f| f.items).max().unwrap_or(0);
+        let q_skip =
+            |f: fn(&SkipCounts) -> u32| queue.iter().map(|x| u64::from(f(&x.skip))).sum::<u64>();
+        let q_skip_max = queue.iter().map(|f| f.skip.skipped).max().unwrap_or(0);
         let max_items = s.iter().map(|f| f.items).max().unwrap_or(0);
         let max_distinct = s.iter().map(|f| f.distinct).max().unwrap_or(0);
         info!(
             "material specialization stats: mode={:?} frames={} busy_frames={} items={} \
              distinct={} base_calls={} mismatches={} max_items={} max_distinct={} \
              us_mean={:.1} us_p95={} us_max={} queue_items={} queue_distinct_pipelines={} \
-             queue_max_items={} queue_us_mean={:.1} queue_us_p95={} queue_us_max={}",
+             queue_max_items={} queue_us_mean={:.1} queue_us_p95={} queue_us_max={} \
+             skip_mode={:?} skip_candidates={} skip_skipped={} skip_max_skipped={} \
+             skip_unchanged={} skip_mismatches={}",
             mode,
             s.len(),
             busy.len(),
@@ -243,6 +271,12 @@ impl SpecializeStats {
             mean(&q_times),
             percentile(&mut q_times, 95),
             q_times.iter().copied().max().unwrap_or(0),
+            crate::queue_skip::skip_mode(),
+            q_skip(|c| c.candidates),
+            q_skip(|c| c.skipped),
+            q_skip_max,
+            q_skip(|c| c.unchanged),
+            q_skip(|c| c.mismatches),
         );
         self.specialize.clear();
     }
