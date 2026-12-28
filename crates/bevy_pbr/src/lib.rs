@@ -42,6 +42,8 @@ mod extended_material;
 mod fog;
 mod light_probe;
 mod lightmap;
+mod mark_order;
+mod mark_order_stats;
 mod material;
 mod medium;
 mod mesh_material;

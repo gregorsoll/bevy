@@ -1154,6 +1154,12 @@ where
         );
     }
 
+    /// Returns the cached bin information of an entity in this phase, if the
+    /// entity is currently queued.
+    pub fn cached_entity(&self, main_entity: &MainEntity) -> Option<&CachedBinnedEntity<BPI>> {
+        self.cached_entity_bin_keys.get(main_entity)
+    }
+
     /// Inserts an entity into the cache with the given change tick.
     pub fn update_cache(
         &mut self,

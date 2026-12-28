@@ -2,6 +2,7 @@ use crate::specialization_memo::{
     self, FrameMemo, MemoMode, QueueCounter, SpecializeFrame, SpecializeStats,
 };
 use crate::*;
+use crate::{mark_order, mark_order_stats};
 use alloc::sync::Arc;
 use bevy_asset::prelude::AssetChanged;
 use bevy_asset::{Asset, AssetEventSystems, AssetId, AssetServer, UntypedAssetId};
@@ -374,6 +375,9 @@ pub struct MaterialsPlugin {
 impl Plugin for MaterialsPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((PrepassPipelinePlugin, PrepassPlugin::new(self.debug_flags)));
+        if mark_order::mark_order() == mark_order::MarkOrder::Check {
+            mark_order::add_check_render_systems(app);
+        }
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_gpu_resource::<SpecializedMaterialPipelineCache>()
@@ -395,6 +399,11 @@ impl Plugin for MaterialsPlugin {
                 .add_systems(
                     RenderStartup,
                     init_material_pipeline.after(MeshPipelineSystems),
+                )
+                .init_resource::<mark_order::MarkOrderCheck>()
+                .add_systems(
+                    Render,
+                    mark_order_stats::record_mark_order_stats.in_set(RenderSystems::PhaseSort),
                 )
                 .add_systems(
                     Render,
@@ -450,8 +459,10 @@ where
         app.init_asset::<M>()
             .register_type::<MeshMaterial3d<M>>()
             .init_resource::<EntitiesNeedingSpecialization<M>>()
-            .add_plugins((ErasedRenderAssetPlugin::<MeshMaterial3d<M>>::default(),))
-            .add_systems(
+            .add_plugins((ErasedRenderAssetPlugin::<MeshMaterial3d<M>>::default(),));
+        let order = mark_order::mark_order();
+        if order == mark_order::MarkOrder::Off {
+            app.add_systems(
                 PostUpdate,
                 (
                     mark_meshes_as_changed_if_their_materials_changed::<M>.ambiguous_with_all(),
@@ -459,6 +470,27 @@ where
                 )
                     .after(mark_3d_meshes_as_changed_if_their_assets_changed),
             );
+        } else {
+            // Mark first, so that the check sees the `Mesh3d` tick of the mark
+            // in the same frame and doesn't echo it in the next one.
+            app.add_systems(
+                PostUpdate,
+                (
+                    mark_meshes_as_changed_if_their_materials_changed::<M>
+                        .ambiguous_with_all()
+                        .before(check_entities_needing_specialization::<M>),
+                    check_entities_needing_specialization::<M>.after(AssetEventSystems),
+                )
+                    .after(mark_3d_meshes_as_changed_if_their_assets_changed),
+            );
+        }
+        if order == mark_order::MarkOrder::Check {
+            app.init_resource::<mark_order::MarkEchoes<M>>().add_systems(
+                PostUpdate,
+                mark_order::add_mark_echoes::<M>
+                    .after(check_entities_needing_specialization::<M>),
+            );
+        }
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             let shaders = initialize_material_shaders::<M>(render_app.world());
@@ -478,6 +510,13 @@ where
                             .in_set(DirtySpecializationSystems::CheckForRemovals),
                     ),
                 );
+            if order == mark_order::MarkOrder::Check {
+                render_app.add_systems(
+                    ExtractSchedule,
+                    mark_order::extract_mark_echoes::<M>
+                        .in_set(DirtySpecializationSystems::CheckForChanges),
+                );
+            }
         }
     }
 }
@@ -1001,6 +1040,7 @@ pub(crate) fn specialize_material_meshes(
     mut results: Local<Vec<(RetainedViewEntity, MainEntity, CachedRenderPipelineId)>>,
     mut stats: Local<SpecializeStats>,
 ) {
+    let _timer = mark_order_stats::SystemTimer::start(mark_order_stats::Slot::SpecializeMaterial);
     let stats_start = specialization_memo::stats_start();
     work_items.clear();
     all_views.clear();
@@ -1265,6 +1305,7 @@ pub fn queue_material_meshes(
     dirty_specializations: Res<DirtySpecializations>,
     mut scratch: Local<(MainEntityHashSet, QueueCounter)>,
 ) {
+    let _timer = mark_order_stats::SystemTimer::start(mark_order_stats::Slot::QueueMaterial);
     let stats_start = specialization_memo::stats_start();
     let (mesh_instances_queued_this_iteration_scratch_space, queue_counter) = &mut *scratch;
     for (view, visible_entities, has_transmission) in &views {

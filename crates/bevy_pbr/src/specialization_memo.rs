@@ -152,6 +152,11 @@ pub(crate) fn stats_enabled() -> bool {
     settings().stats_every > 0
 }
 
+/// Frames per statistics window, 0 without statistics.
+pub(crate) fn stats_every() -> u32 {
+    settings().stats_every
+}
+
 /// Start time for the statistics, `None` without statistics.
 pub(crate) fn stats_start() -> Option<Instant> {
     stats_enabled().then(Instant::now)

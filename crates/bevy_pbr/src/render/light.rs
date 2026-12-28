@@ -1,4 +1,5 @@
 use crate::*;
+use crate::mark_order_stats;
 use alloc::sync::Arc;
 use bevy_asset::UntypedAssetId;
 use bevy_camera::primitives::{
@@ -2444,6 +2445,7 @@ pub(crate) fn specialize_shadows(
     mut work_items: Local<Vec<ShadowSpecializationWorkItem>>,
     mut all_shadow_views: Local<HashSet<RetainedViewEntity, FixedHasher>>,
 ) {
+    let _timer = mark_order_stats::SystemTimer::start(mark_order_stats::Slot::SpecializeShadows);
     work_items.clear();
     all_shadow_views.clear();
 
@@ -2685,6 +2687,7 @@ pub fn queue_shadows(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
+    let _timer = mark_order_stats::SystemTimer::start(mark_order_stats::Slot::QueueShadows);
     for (light_entity, extracted_view_light, view_light_render_layers) in &view_light_entities {
         let Some(shadow_phase) =
             shadow_render_phases.get_mut(&extracted_view_light.retained_view_entity)

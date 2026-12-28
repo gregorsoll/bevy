@@ -1,5 +1,6 @@
 mod prepass_bindings;
 
+use crate::mark_order_stats;
 use crate::{
     alpha_mode_pipeline_key, binding_arrays_are_usable, buffer_layout,
     collect_meshes_for_gpu_building, init_material_pipeline, set_mesh_motion_vector_flags,
@@ -1006,6 +1007,7 @@ pub(crate) fn specialize_prepass_material_meshes(
     mut removals: Local<Vec<(RetainedViewEntity, MainEntity)>>,
     mut all_views: Local<HashSet<RetainedViewEntity, FixedHasher>>,
 ) {
+    let _timer = mark_order_stats::SystemTimer::start(mark_order_stats::Slot::SpecializePrepass);
     work_items.clear();
     removals.clear();
     all_views.clear();
@@ -1317,6 +1319,7 @@ pub fn queue_prepass_material_meshes(
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
 ) {
+    let _timer = mark_order_stats::SystemTimer::start(mark_order_stats::Slot::QueuePrepass);
     for (extracted_view, visible_entities) in &views {
         let (
             mut opaque_phase,
