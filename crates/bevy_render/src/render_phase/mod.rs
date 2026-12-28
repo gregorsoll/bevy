@@ -1160,6 +1160,34 @@ where
         self.cached_entity_bin_keys.get(main_entity)
     }
 
+    /// Returns the position of an entity among the instances of its bin, if
+    /// the entity is queued and its bin keeps an order.
+    ///
+    /// For multidrawable meshes this is the index of the instance in the GPU
+    /// buffer of its batch set, for batchable meshes the index in its bin.
+    /// Unbatchable and non-mesh items are kept in hash maps without a defined
+    /// order, so they return `None`.
+    pub fn instance_position(&self, main_entity: &MainEntity) -> Option<u32> {
+        let key = self.cached_entity(main_entity)?.cached_bin_key.as_ref()?;
+        match key.phase_type {
+            BinnedRenderPhaseType::MultidrawableMesh => {
+                let batch_set = self.multidrawable_meshes.get(&key.batch_set_key)?;
+                let bin_index = batch_set.bin_key_to_bin_index.get(&key.bin_key)?;
+                let bin = batch_set.bins.get(bin_index.0 as usize)?.as_ref()?;
+                bin.entity_to_binned_mesh_instance_index
+                    .get(main_entity)
+                    .map(|index| index.0)
+            }
+            BinnedRenderPhaseType::BatchableMesh => self
+                .batchable_meshes
+                .get(&(key.batch_set_key.clone(), key.bin_key.clone()))?
+                .entities
+                .get_index_of(main_entity)
+                .and_then(|index| u32::try_from(index).ok()),
+            BinnedRenderPhaseType::UnbatchableMesh | BinnedRenderPhaseType::NonMesh => None,
+        }
+    }
+
     /// Inserts an entity into the cache with the given change tick.
     pub fn update_cache(
         &mut self,

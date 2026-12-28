@@ -21,7 +21,13 @@
 //!   back as an echo, which reproduces the old path at its worst. The phase
 //!   placement (batch set key, bin key, phase type) of each echo in every
 //!   binned phase (opaque, alpha mask, prepass, deferred, shadow) is taken
-//!   before queuing and compared afterwards; differences are reported.
+//!   before queuing and compared afterwards. A placement is the batch set
+//!   key, the bin key, the phase type and the position of the instance in its
+//!   bin. A different key is a mismatch and is reported as an error. The same
+//!   key at another position is counted as reordered: this is the move within
+//!   the bin that the old path makes on every echo (`swap_remove`, then
+//!   append), and that the new order no longer makes. Unbatchable and
+//!   non-mesh items have no position, their bins are hash maps.
 //! - anything else: mark before check.
 
 use core::hash::{BuildHasher, Hash, Hasher};
@@ -40,10 +46,10 @@ use bevy_log::info;
 use bevy_mesh::Mesh3d;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_platform::hash::FixedHasher;
+use bevy_render::camera::DirtySpecializationSystems;
 use bevy_render::render_phase::{BinnedPhaseItem, BinnedRenderPhase, ViewBinnedRenderPhases};
 use bevy_render::sync_world::{MainEntity, MainEntityHashSet};
 use bevy_render::view::RetainedViewEntity;
-use bevy_render::camera::DirtySpecializationSystems;
 use bevy_render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
 use crate::mark_order_stats::record_mark_order_stats;
@@ -106,10 +112,7 @@ impl<M> Default for MarkEchoes<M> {
 /// Check mode, after `check_entities_needing_specialization`: adds the echoes
 /// the old order would have produced.
 pub(crate) fn add_mark_echoes<M: Material>(
-    marked: Query<
-        Entity,
-        Or<(Changed<MeshMaterial3d<M>>, AssetChanged<MeshMaterial3d<M>>)>,
-    >,
+    marked: Query<Entity, Or<(Changed<MeshMaterial3d<M>>, AssetChanged<MeshMaterial3d<M>>)>>,
     alive: Query<(), (With<Mesh3d>, With<MeshMaterial3d<M>>)>,
     mut echoes: ResMut<MarkEchoes<M>>,
     mut needs: ResMut<EntitiesNeedingSpecialization<M>>,
@@ -169,6 +172,7 @@ pub(crate) struct CheckCounts {
     pub(crate) compared: u64,
     pub(crate) unchanged: u64,
     pub(crate) mismatches: u64,
+    pub(crate) reordered: u64,
     pub(crate) gone: u64,
     pub(crate) new: u64,
 }
@@ -178,6 +182,7 @@ impl CheckCounts {
         self.compared += other.compared;
         self.unchanged += other.unchanged;
         self.mismatches += other.mismatches;
+        self.reordered += other.reordered;
         self.gone += other.gone;
         self.new += other.new;
     }
@@ -185,10 +190,19 @@ impl CheckCounts {
 
 type PlacementKey = (u8, RetainedViewEntity, MainEntity);
 
+/// Placement of a queued entity in a binned phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    /// Hash of batch set key, bin key and phase type.
+    pub(crate) key: u64,
+    /// Position of the instance in its bin, if the bin keeps an order.
+    pub(crate) position: Option<u32>,
+}
+
 /// Render world: placements of the echoes before queuing and the counts.
 #[derive(Resource, Default)]
 pub(crate) struct MarkOrderCheck {
-    before: HashMap<PlacementKey, u64, FixedHasher>,
+    before: HashMap<PlacementKey, Placement, FixedHasher>,
     pub(crate) frame: CheckCounts,
     window: CheckCounts,
 }
@@ -207,21 +221,27 @@ impl MarkOrderCheck {
     }
 
     /// Compares one placement after queuing with the one before.
-    fn compare(&mut self, key: PlacementKey, after: Option<u64>) {
+    fn compare(&mut self, key: PlacementKey, after: Option<Placement>) {
         let before = self.before.remove(&key);
         record(&mut self.frame, before, after);
     }
 }
 
 /// Counts one placement pair.
-pub(crate) fn record(counts: &mut CheckCounts, before: Option<u64>, after: Option<u64>) {
+pub(crate) fn record(
+    counts: &mut CheckCounts,
+    before: Option<Placement>,
+    after: Option<Placement>,
+) {
     match (before, after) {
         (Some(a), Some(b)) => {
             counts.compared += 1;
-            if a == b {
-                counts.unchanged += 1;
-            } else {
+            if a.key != b.key {
                 counts.mismatches += 1;
+            } else if a.position != b.position {
+                counts.reordered += 1;
+            } else {
+                counts.unchanged += 1;
             }
         }
         (Some(_), None) => counts.gone += 1,
@@ -244,7 +264,11 @@ pub(crate) struct BinnedPhases<'w> {
 
 impl BinnedPhases<'_> {
     /// Calls `f` for every echo in every view of every phase.
-    fn visit(&self, echoes: &MainEntityHashSet, f: &mut impl FnMut(PlacementKey, Option<u64>)) {
+    fn visit(
+        &self,
+        echoes: &MainEntityHashSet,
+        f: &mut impl FnMut(PlacementKey, Option<Placement>),
+    ) {
         visit_phase(0, self.opaque.as_deref(), echoes, f);
         visit_phase(1, self.alpha_mask.as_deref(), echoes, f);
         visit_phase(2, self.opaque_prepass.as_deref(), echoes, f);
@@ -259,23 +283,23 @@ fn visit_phase<BPI: BinnedPhaseItem>(
     kind: u8,
     phases: Option<&ViewBinnedRenderPhases<BPI>>,
     echoes: &MainEntityHashSet,
-    f: &mut impl FnMut(PlacementKey, Option<u64>),
+    f: &mut impl FnMut(PlacementKey, Option<Placement>),
 ) {
     let Some(phases) = phases else {
         return;
     };
     for (view, phase) in phases.iter() {
         for entity in echoes {
-            f((kind, *view, *entity), fingerprint(phase, entity));
+            f((kind, *view, *entity), placement(phase, entity));
         }
     }
 }
 
-/// Hash of the cached placement of an entity, `None` if it isn't queued.
-pub(crate) fn fingerprint<BPI: BinnedPhaseItem>(
+/// Placement of an entity, `None` if it isn't queued.
+pub(crate) fn placement<BPI: BinnedPhaseItem>(
     phase: &BinnedRenderPhase<BPI>,
     entity: &MainEntity,
-) -> Option<u64> {
+) -> Option<Placement> {
     let cached = phase.cached_entity(entity)?;
     let mut hasher = FixedHasher.build_hasher();
     match &cached.cached_bin_key {
@@ -287,7 +311,10 @@ pub(crate) fn fingerprint<BPI: BinnedPhaseItem>(
         }
         None => 0u8.hash(&mut hasher),
     }
-    Some(hasher.finish())
+    Some(Placement {
+        key: hasher.finish(),
+        position: phase.instance_position(entity),
+    })
 }
 
 /// Check mode, before queuing: remembers the placement of every echo.
@@ -319,31 +346,5 @@ pub(crate) fn compare_echo_placements(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_order() {
-        assert_eq!(MarkOrder::parse(None), MarkOrder::On);
-        assert_eq!(MarkOrder::parse(Some("1")), MarkOrder::On);
-        assert_eq!(MarkOrder::parse(Some("0")), MarkOrder::Off);
-        assert_eq!(MarkOrder::parse(Some(" off ")), MarkOrder::Off);
-        assert_eq!(MarkOrder::parse(Some("false")), MarkOrder::Off);
-        assert_eq!(MarkOrder::parse(Some("check")), MarkOrder::Check);
-    }
-
-    #[test]
-    fn record_counts_pairs() {
-        let mut counts = CheckCounts::default();
-        record(&mut counts, Some(1), Some(1));
-        record(&mut counts, Some(1), Some(2));
-        record(&mut counts, Some(1), None);
-        record(&mut counts, None, Some(3));
-        record(&mut counts, None, None);
-        assert_eq!(counts.compared, 2);
-        assert_eq!(counts.unchanged, 1);
-        assert_eq!(counts.mismatches, 1);
-        assert_eq!(counts.gone, 1);
-        assert_eq!(counts.new, 1);
-    }
-}
+#[path = "mark_order_tests.rs"]
+mod tests;

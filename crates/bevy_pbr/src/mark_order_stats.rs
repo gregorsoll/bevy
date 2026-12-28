@@ -137,7 +137,7 @@ impl MarkOrderStats {
         let mut line = format!(
             "material mark order stats: mode={:?} frames={} entries={} repeats={} echoes={} \
              max_entries={} max_repeats={} check_compared={} check_unchanged={} \
-             check_mismatches={} check_gone={} check_new={}",
+             check_mismatches={} check_reordered={} check_gone={} check_new={}",
             mark_order::mark_order(),
             frames.len(),
             sum(|f| f.entries),
@@ -148,6 +148,7 @@ impl MarkOrderStats {
             total.compared,
             total.unchanged,
             total.mismatches,
+            total.reordered,
             total.gone,
             total.new,
         );
